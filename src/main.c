@@ -18,18 +18,24 @@ int main(void) {
     printf("Launching Core 1 vision...\n");
     vision_start();
 
+    uint32_t last_frame_id = 0;
+
     while (1) {
         IronTarget target;
         if (vision_get_target(&target)) {
-            if (target.iron_detected) {
-                printf("DETECTED | x=%5.2f, y=%5.2f\n", target.x, target.y);
-            } else {
-                printf("IDLE     | no hot object above threshold\n");
+            if (target.frame_id != last_frame_id) {
+                last_frame_id = target.frame_id;
+                if (target.iron_detected) {
+                    printf("DETECTED | x=%5.2f, y=%5.2f | peak=%5.1f C\n",
+                           target.x, target.y, target.peak_temp);
+                } else {
+                    printf("IDLE     | peak=%5.1f C\n", target.peak_temp);
+                }
             }
         } else {
             printf("WAITING  | initializing camera...\n");
         }
-        sleep_ms(200);
+        sleep_ms(50);
     }
 
     return 0;
@@ -72,3 +78,4 @@ int main(void)
     }
 }
 */
+

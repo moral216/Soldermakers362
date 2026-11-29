@@ -8,13 +8,12 @@
 #include "hardware/timer.h"
 #include <stdbool.h>
 
-#define MLX_I2C_FINAL_LSB     9u
-#define MLX_I2C_DATA_LSB      1u
-#define MLX_I2C_NAK_LSB       0u
-#define MLX_DMA_TIMEOUT_US    500000u // 500 ms safety timeout
+#define MLX_I2C_FINAL_LSB 9u
+#define MLX_I2C_DATA_LSB  1u
+#define MLX_I2C_NAK_LSB   0u
+#define MLX_DMA_TIMEOUT_US 500000u
 
 // 16-bit PIO command for "read 1 byte + send ACK" placed in bits [31:16]
-// (i2c.pio shifts left with a 16-bit autopull threshold)
 static const uint32_t tx_cmd_read_ack = ((uint32_t)(0xFFu << MLX_I2C_DATA_LSB)) << 16;
 
 static PIO mlx_pio = pio0;
@@ -63,6 +62,9 @@ static bool dma_wait_with_timeout(int chan, uint32_t timeout_us) {
 static void i2c_recover_bus(void) {
     i2c_rx_enable(mlx_pio, mlx_sm, false);
     i2c_set_push_thresh(mlx_pio, mlx_sm, 8u);
+    while (!pio_sm_is_rx_fifo_empty(mlx_pio, mlx_sm)) {
+        (void)pio_i2c_get(mlx_pio, mlx_sm);
+    }
     pio_i2c_resume_after_error(mlx_pio, mlx_sm);
     pio_i2c_stop(mlx_pio, mlx_sm);
     i2c_wait_idle(mlx_pio, mlx_sm);
@@ -113,12 +115,19 @@ void MLX90640_I2CFreqSet(int freq) {
 }
 
 int MLX90640_I2CGeneralReset(void) {
+    if (!mlx_initialized) {
+        return -MLX90640_I2C_NACK_ERROR;
+    }
     uint8_t cmd = 0x06;
     int err = pio_i2c_write_blocking(mlx_pio, mlx_sm, 0x00, &cmd, 1);
     return (err == 0) ? MLX90640_NO_ERROR : -MLX90640_I2C_NACK_ERROR;
 }
 
 int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data) {
+    if (!mlx_initialized) {
+        return -MLX90640_I2C_NACK_ERROR;
+    }
+
     uint8_t buf[4];
     buf[0] = (uint8_t)(writeAddress >> 8);
     buf[1] = (uint8_t)(writeAddress & 0xFFu);
@@ -130,6 +139,9 @@ int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data) {
 }
 
 int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddressRead, uint16_t *data) {
+    if (!mlx_initialized) {
+        return -MLX90640_I2C_NACK_ERROR;
+    }
     if (nMemAddressRead == 0) {
         return MLX90640_NO_ERROR;
     }

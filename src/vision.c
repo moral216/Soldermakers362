@@ -7,14 +7,19 @@
 #include <math.h>
 #include <stddef.h>
 
-#define MLX90640_ADDR 0x33
+#define MLX90640_ADDR        0x33
 #define MLX_REFRESH_RATE_8HZ 0x04
-#define MLX_EMISSIVITY 0.95f
-#define MLX_TA_SHIFT_C 8.0f
+#define MLX_EMISSIVITY       0.95f
+#define MLX_TA_SHIFT_C       8.0f
 
-#define IRON_DETECT_TEMP_C 150.0f
-#define IRON_PIXEL_MIN_C 148.0f
-#define IRON_PEAK_WINDOW_C 15.0f
+// Hysteresis thresholds prevent arm chatter near the detection boundary
+#define IRON_DETECT_ON_C     150.0f
+#define IRON_DETECT_OFF_C    135.0f
+#define IRON_PIXEL_MIN_C     130.0f
+#define IRON_PEAK_WINDOW_C   15.0f
+
+// EMA smoothing factor (0.0 = frozen, 1.0 = raw/unfiltered)
+#define CENTROID_EMA_ALPHA   0.35f
 
 static uint32_t core1_stack[2048];
 
@@ -25,12 +30,12 @@ static float temp_map[MLX90640_PIXEL_NUM];
 
 // Shared state between Core 1 (writer) and Core 0 (reader)
 static critical_section_t target_lock;
-static IronTarget latest_target = {0.0f, 0.0f, false};
+static IronTarget latest_target = {0.0f, 0.0f, 0.0f, 0u, false};
 static bool has_valid_frame = false;
 static bool vision_started = false;
 
-static IronTarget compute_centroid(const float *temps) {
-    IronTarget result = {0.0f, 0.0f, false};
+static IronTarget compute_centroid(const float *temps, bool was_detected, float prev_x, float prev_y, uint32_t frame_id) {
+    IronTarget result = {0.0f, 0.0f, -1000.0f, frame_id, false};
 
     float max_temp = -1000.0f;
     for (int i = 0; i < MLX90640_PIXEL_NUM; i++) {
@@ -39,8 +44,11 @@ static IronTarget compute_centroid(const float *temps) {
             max_temp = t;
         }
     }
+    result.peak_temp = max_temp;
 
-    if (max_temp < IRON_DETECT_TEMP_C) {
+    // Schmitt-trigger hysteresis
+    float detect_thresh = was_detected ? IRON_DETECT_OFF_C : IRON_DETECT_ON_C;
+    if (max_temp < detect_thresh) {
         return result; // iron_detected remains false
     }
 
@@ -67,8 +75,17 @@ static IronTarget compute_centroid(const float *temps) {
     }
 
     if (sum_w > 0.0f) {
-        result.x = sum_wx / sum_w;
-        result.y = sum_wy / sum_w;
+        float raw_x = sum_wx / sum_w;
+        float raw_y = sum_wy / sum_w;
+
+        // Smooth with EMA if already tracking; snap immediately on fresh detection
+        if (was_detected) {
+            result.x = prev_x + CENTROID_EMA_ALPHA * (raw_x - prev_x);
+            result.y = prev_y + CENTROID_EMA_ALPHA * (raw_y - prev_y);
+        } else {
+            result.x = raw_x;
+            result.y = raw_y;
+        }
         result.iron_detected = true;
     }
 
@@ -82,14 +99,14 @@ static void core1_vision_loop(void) {
         sleep_ms(50);
     }
 
-    
     (void)MLX90640_ExtractParameters(ee_data, &mlx_params);
-
     (void)MLX90640_SetChessMode(MLX90640_ADDR);
     (void)MLX90640_SetRefreshRate(MLX90640_ADDR, MLX_REFRESH_RATE_8HZ);
     (void)MLX90640_SynchFrame(MLX90640_ADDR);
 
     uint8_t subpages_seen = 0;
+    uint32_t frame_counter = 0;
+    IronTarget prev = {0.0f, 0.0f, 0.0f, 0u, false};
 
     while (1) {
         int subpage = MLX90640_GetFrameData(MLX90640_ADDR, frame_data);
@@ -112,7 +129,9 @@ static void core1_vision_loop(void) {
         MLX90640_BadPixelsCorrection(mlx_params.brokenPixels, temp_map, mode, &mlx_params);
         MLX90640_BadPixelsCorrection(mlx_params.outlierPixels, temp_map, mode, &mlx_params);
 
-        IronTarget next = compute_centroid(temp_map);
+        frame_counter++;
+        IronTarget next = compute_centroid(temp_map, prev.iron_detected, prev.x, prev.y, frame_counter);
+        prev = next;
 
         critical_section_enter_blocking(&target_lock);
         latest_target = next;
@@ -130,8 +149,6 @@ void vision_start(void) {
     multicore_launch_core1_with_stack(core1_vision_loop, core1_stack, sizeof(core1_stack));
 }
 
-// Populates *out with the latest target.
-// Returns true once Core 1 has produced at least one full thermal frame.
 bool vision_get_target(IronTarget *out) {
     if (!out || !vision_started) {
         return false;
