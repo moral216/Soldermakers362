@@ -4,20 +4,28 @@
 #include "i2c.pio.h"
 #include "hardware/pio.h"
 #include "hardware/dma.h"
+#include "hardware/gpio.h"
 #include "hardware/clocks.h"
 #include "hardware/timer.h"
 #include <stdbool.h>
+#include <stddef.h>
 
-#define MLX_I2C_FINAL_LSB 9u
-#define MLX_I2C_DATA_LSB  1u
-#define MLX_I2C_NAK_LSB   0u
+_Static_assert(PIN_MLX_SCL == PIN_MLX_SDA + 1,
+               "stock i2c.pio requires PIN_MLX_SCL == PIN_MLX_SDA + 1");
+
+#define MLX_I2C_ICOUNT_LSB 10u
+#define MLX_I2C_FINAL_LSB  9u
+#define MLX_I2C_DATA_LSB   1u
+#define MLX_I2C_NAK_LSB    0u
+#define MLX_I2C_TIMEOUT_US 50000u
 #define MLX_DMA_TIMEOUT_US 500000u
 
-// 16-bit PIO command for "read 1 byte + send ACK" placed in bits [31:16]
-static const uint32_t tx_cmd_read_ack = ((uint32_t)(0xFFu << MLX_I2C_DATA_LSB)) << 16;
+static uint32_t tx_cmd_read_ack = ((uint32_t)(0xFFu << MLX_I2C_DATA_LSB)) << 16;
 
-static PIO mlx_pio = pio0;
+static PIO mlx_pio = NULL;
 static uint mlx_sm = 0;
+static uint mlx_offset = 0;
+static int mlx_freq_arg = 400;
 static int dma_tx_chan = -1;
 static int dma_rx_chan = -1;
 static dma_channel_config dma_tx_cfg;
@@ -40,12 +48,64 @@ static void i2c_set_push_thresh(PIO pio, uint sm, uint thresh) {
     );
 }
 
-static void i2c_wait_idle(PIO pio, uint sm) {
-    pio->fdebug = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
-    while (!(pio->fdebug & (1u << (PIO_FDEBUG_TXSTALL_LSB + sm))) &&
-           !pio_i2c_check_error(pio, sm)) {
+static bool i2c_put_with_timeout(PIO pio, uint sm, uint16_t data, uint32_t timeout_us) {
+    uint32_t start = time_us_32();
+    while (pio_sm_is_tx_fifo_full(pio, sm)) {
+        if (pio_i2c_check_error(pio, sm) || (time_us_32() - start) > timeout_us) {
+            return false;
+        }
         tight_loop_contents();
     }
+    if (pio_i2c_check_error(pio, sm)) {
+        return false;
+    }
+    pio_sm_put(pio, sm, ((uint32_t)data) << 16);
+    return true;
+}
+
+static bool i2c_start_timeout(PIO pio, uint sm, uint32_t timeout_us) {
+    return i2c_put_with_timeout(pio, sm, 2u << MLX_I2C_ICOUNT_LSB, timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC1_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC0_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, pio_encode_mov(pio_isr, pio_null), timeout_us);
+}
+
+static bool i2c_repstart_timeout(PIO pio, uint sm, uint32_t timeout_us) {
+    return i2c_put_with_timeout(pio, sm, 4u << MLX_I2C_ICOUNT_LSB, timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC0_SD1], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC1_SD1], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC1_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC0_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, pio_encode_mov(pio_isr, pio_null), timeout_us);
+}
+
+static bool i2c_stop_timeout(PIO pio, uint sm, uint32_t timeout_us) {
+    return i2c_put_with_timeout(pio, sm, 2u << MLX_I2C_ICOUNT_LSB, timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC0_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC1_SD0], timeout_us) &&
+           i2c_put_with_timeout(pio, sm, set_scl_sda_program_instructions[I2C_SC1_SD1], timeout_us);
+}
+
+static bool i2c_wait_idle(PIO pio, uint sm, uint32_t timeout_us) {
+    uint32_t start = time_us_32();
+
+    // First wait for queued TX words to drain so a prior stall cannot cause early exit
+    while (!pio_sm_is_tx_fifo_empty(pio, sm)) {
+        if (pio_i2c_check_error(pio, sm) || (time_us_32() - start) > timeout_us) {
+            return false;
+        }
+        tight_loop_contents();
+    }
+
+    uint32_t txstall_mask = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
+    pio->fdebug = txstall_mask;
+    while (!(pio->fdebug & txstall_mask)) {
+        if (pio_i2c_check_error(pio, sm) || (time_us_32() - start) > timeout_us) {
+            return false;
+        }
+        tight_loop_contents();
+    }
+    return !pio_i2c_check_error(pio, sm);
 }
 
 static bool dma_wait_with_timeout(int chan, uint32_t timeout_us) {
@@ -60,14 +120,65 @@ static bool dma_wait_with_timeout(int chan, uint32_t timeout_us) {
 }
 
 static void i2c_recover_bus(void) {
-    i2c_rx_enable(mlx_pio, mlx_sm, false);
-    i2c_set_push_thresh(mlx_pio, mlx_sm, 8u);
-    while (!pio_sm_is_rx_fifo_empty(mlx_pio, mlx_sm)) {
-        (void)pio_i2c_get(mlx_pio, mlx_sm);
+    pio_sm_set_enabled(mlx_pio, mlx_sm, false);
+    pio_sm_clear_fifos(mlx_pio, mlx_sm);
+    pio_interrupt_clear(mlx_pio, mlx_sm);
+
+    // Temporarily switch SDA/SCL to SIO open-drain mode to clear any stuck slave
+    gpio_set_oeover(PIN_MLX_SDA, GPIO_OVERRIDE_NORMAL);
+    gpio_set_oeover(PIN_MLX_SCL, GPIO_OVERRIDE_NORMAL);
+    gpio_init(PIN_MLX_SDA);
+    gpio_init(PIN_MLX_SCL);
+    gpio_pull_up(PIN_MLX_SDA);
+    gpio_pull_up(PIN_MLX_SCL);
+    gpio_put(PIN_MLX_SDA, 0);
+    gpio_put(PIN_MLX_SCL, 0);
+    gpio_set_dir(PIN_MLX_SDA, GPIO_IN);
+    gpio_set_dir(PIN_MLX_SCL, GPIO_IN);
+    busy_wait_us(5);
+
+    // Clock SCL up to 9 times until the slave releases SDA high
+    for (int i = 0; i < 9 && !gpio_get(PIN_MLX_SDA); i++) {
+        gpio_set_dir(PIN_MLX_SCL, GPIO_OUT);
+        busy_wait_us(5);
+        gpio_set_dir(PIN_MLX_SCL, GPIO_IN);
+        busy_wait_us(5);
     }
-    pio_i2c_resume_after_error(mlx_pio, mlx_sm);
-    pio_i2c_stop(mlx_pio, mlx_sm);
-    i2c_wait_idle(mlx_pio, mlx_sm);
+
+    // Generate a clean STOP condition: SDA low -> SCL high -> SDA high
+    gpio_set_dir(PIN_MLX_SDA, GPIO_OUT);
+    busy_wait_us(5);
+    gpio_set_dir(PIN_MLX_SCL, GPIO_IN);
+    busy_wait_us(5);
+    gpio_set_dir(PIN_MLX_SDA, GPIO_IN);
+    busy_wait_us(5);
+
+    // Hand pins back to PIO and restore configured clock divider
+    i2c_program_init(mlx_pio, mlx_sm, mlx_offset, PIN_MLX_SDA, PIN_MLX_SCL);
+    MLX90640_I2CFreqSet(mlx_freq_arg);
+}
+
+static int i2c_write_bytes(uint8_t slaveAddr, const uint8_t *buf, size_t len) {
+    i2c_rx_enable(mlx_pio, mlx_sm, false);
+    bool ok = i2c_start_timeout(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US) &&
+              i2c_put_with_timeout(mlx_pio, mlx_sm, ((uint16_t)slaveAddr << 2) | (1u << MLX_I2C_NAK_LSB), MLX_I2C_TIMEOUT_US);
+
+    for (size_t i = 0; ok && i < len; i++) {
+        uint16_t final_bit = (i + 1u == len) ? (1u << MLX_I2C_FINAL_LSB) : 0u;
+        uint16_t cmd = (((uint16_t)buf[i]) << MLX_I2C_DATA_LSB) | final_bit | (1u << MLX_I2C_NAK_LSB);
+        ok = i2c_put_with_timeout(mlx_pio, mlx_sm, cmd, MLX_I2C_TIMEOUT_US);
+    }
+
+    if (ok) {
+        ok = i2c_stop_timeout(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US) &&
+             i2c_wait_idle(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US);
+    }
+
+    if (!ok) {
+        i2c_recover_bus();
+        return -MLX90640_I2C_NACK_ERROR;
+    }
+    return MLX90640_NO_ERROR;
 }
 
 void MLX90640_I2CInit(void) {
@@ -75,22 +186,22 @@ void MLX90640_I2CInit(void) {
         return;
     }
 
-    uint offset = pio_add_program(mlx_pio, &i2c_program);
-    mlx_sm = pio_claim_unused_sm(mlx_pio, true);
-    i2c_program_init(mlx_pio, mlx_sm, offset, PIN_MLX_SDA, PIN_MLX_SCL);
+    bool claimed = pio_claim_free_sm_and_add_program_for_gpio_range(
+        &i2c_program, &mlx_pio, &mlx_sm, &mlx_offset, PIN_MLX_SDA, 2, true
+    );
+    hard_assert(claimed);
 
-    // Claim two DMA channels (safe alongside any Core 0 DMA peripherals)
+    i2c_program_init(mlx_pio, mlx_sm, mlx_offset, PIN_MLX_SDA, PIN_MLX_SCL);
+
     dma_tx_chan = dma_claim_unused_channel(true);
     dma_rx_chan = dma_claim_unused_channel(true);
 
-    // TX DMA: repeatedly feeds tx_cmd_read_ack into PIO TX FIFO
     dma_tx_cfg = dma_channel_get_default_config(dma_tx_chan);
     channel_config_set_transfer_data_size(&dma_tx_cfg, DMA_SIZE_32);
     channel_config_set_read_increment(&dma_tx_cfg, false);
     channel_config_set_write_increment(&dma_tx_cfg, false);
     channel_config_set_dreq(&dma_tx_cfg, pio_get_dreq(mlx_pio, mlx_sm, true));
 
-    // RX DMA: drains 16-bit big-endian-packed words from PIO RX FIFO into caller buffer
     dma_rx_cfg = dma_channel_get_default_config(dma_rx_chan);
     channel_config_set_transfer_data_size(&dma_rx_cfg, DMA_SIZE_16);
     channel_config_set_read_increment(&dma_rx_cfg, false);
@@ -105,6 +216,7 @@ void MLX90640_I2CFreqSet(int freq) {
     if (freq <= 0) {
         return;
     }
+    mlx_freq_arg = freq;
 
     float freq_hz = (freq <= 2000) ? ((float)freq * 1000.0f) : (float)freq;
     float div = (float)clock_get_hz(clk_sys) / (32.0f * freq_hz);
@@ -119,8 +231,7 @@ int MLX90640_I2CGeneralReset(void) {
         return -MLX90640_I2C_NACK_ERROR;
     }
     uint8_t cmd = 0x06;
-    int err = pio_i2c_write_blocking(mlx_pio, mlx_sm, 0x00, &cmd, 1);
-    return (err == 0) ? MLX90640_NO_ERROR : -MLX90640_I2C_NACK_ERROR;
+    return i2c_write_bytes(0x00, &cmd, 1);
 }
 
 int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data) {
@@ -134,8 +245,7 @@ int MLX90640_I2CWrite(uint8_t slaveAddr, uint16_t writeAddress, uint16_t data) {
     buf[2] = (uint8_t)(data >> 8);
     buf[3] = (uint8_t)(data & 0xFFu);
 
-    int err = pio_i2c_write_blocking(mlx_pio, mlx_sm, slaveAddr, buf, sizeof(buf));
-    return (err == 0) ? MLX90640_NO_ERROR : -MLX90640_I2C_NACK_ERROR;
+    return i2c_write_bytes(slaveAddr, buf, sizeof(buf));
 }
 
 int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddressRead, uint16_t *data) {
@@ -151,29 +261,28 @@ int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddr
 
     // Phase 1: Send 16-bit big-endian register address (no STOP)
     i2c_rx_enable(mlx_pio, mlx_sm, false);
-    pio_i2c_start(mlx_pio, mlx_sm);
-    pio_i2c_put_or_err(mlx_pio, mlx_sm, ((uint16_t)slaveAddr << 2) | (1u << MLX_I2C_NAK_LSB));
-    pio_i2c_put_or_err(mlx_pio, mlx_sm, (((uint16_t)(startAddress >> 8)) << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB));
-    pio_i2c_put_or_err(mlx_pio, mlx_sm, (((uint16_t)(startAddress & 0xFFu)) << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB));
-    i2c_wait_idle(mlx_pio, mlx_sm);
+    bool ok = i2c_start_timeout(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US) &&
+              i2c_put_with_timeout(mlx_pio, mlx_sm, ((uint16_t)slaveAddr << 2) | (1u << MLX_I2C_NAK_LSB), MLX_I2C_TIMEOUT_US) &&
+              i2c_put_with_timeout(mlx_pio, mlx_sm, (((uint16_t)(startAddress >> 8)) << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB), MLX_I2C_TIMEOUT_US) &&
+              i2c_put_with_timeout(mlx_pio, mlx_sm, (((uint16_t)(startAddress & 0xFFu)) << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB), MLX_I2C_TIMEOUT_US) &&
+              i2c_wait_idle(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US);
 
-    if (pio_i2c_check_error(mlx_pio, mlx_sm)) {
+    if (!ok) {
         i2c_recover_bus();
         return -MLX90640_I2C_NACK_ERROR;
     }
 
-    // Phase 2a: Repeated START + read address with autopush still disabled
-    // so the echoed address byte never enters the RX DMA stream
-    pio_i2c_repstart(mlx_pio, mlx_sm);
-    pio_i2c_put_or_err(mlx_pio, mlx_sm, ((uint16_t)slaveAddr << 2) | (1u << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB));
-    i2c_wait_idle(mlx_pio, mlx_sm);
+    // Phase 2a: Repeated START + read address with autopush disabled
+    ok = i2c_repstart_timeout(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US) &&
+         i2c_put_with_timeout(mlx_pio, mlx_sm, ((uint16_t)slaveAddr << 2) | (1u << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB), MLX_I2C_TIMEOUT_US) &&
+         i2c_wait_idle(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US);
 
-    if (pio_i2c_check_error(mlx_pio, mlx_sm)) {
+    if (!ok) {
         i2c_recover_bus();
         return -MLX90640_I2C_NACK_ERROR;
     }
 
-    // Drain any stale RX words and reset ISR shift counter before enabling 16-bit autopush
+    // Drain stale RX words and reset ISR shift counter before enabling 16-bit autopush
     while (!pio_sm_is_rx_fifo_empty(mlx_pio, mlx_sm)) {
         (void)pio_i2c_get(mlx_pio, mlx_sm);
     }
@@ -187,28 +296,27 @@ int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddr
     dma_channel_configure(
         dma_rx_chan,
         &dma_rx_cfg,
-        data,                     // write_addr
-        &mlx_pio->rxf[mlx_sm],    // read_addr
-        nMemAddressRead,          // transfer_count (16-bit words)
-        true                      // start immediately
+        data,
+        &mlx_pio->rxf[mlx_sm],
+        nMemAddressRead,
+        true
     );
 
     dma_channel_configure(
         dma_tx_chan,
         &dma_tx_cfg,
-        &mlx_pio->txf[mlx_sm],    // write_addr
-        &tx_cmd_read_ack,         // read_addr
-        ack_bytes,                // transfer_count (bytes with ACK)
-        true                      // start immediately
+        &mlx_pio->txf[mlx_sm],
+        &tx_cmd_read_ack,
+        ack_bytes,
+        true
     );
 
-    bool ok = dma_wait_with_timeout(dma_tx_chan, MLX_DMA_TIMEOUT_US);
+    ok = dma_wait_with_timeout(dma_tx_chan, MLX_DMA_TIMEOUT_US);
     if (ok) {
-        // Queue the final byte (Final=1, NAK=1) + STOP while last TX FIFO words clock out
         uint16_t final_cmd = (1u << MLX_I2C_FINAL_LSB) | (0xFFu << MLX_I2C_DATA_LSB) | (1u << MLX_I2C_NAK_LSB);
-        pio_i2c_put_or_err(mlx_pio, mlx_sm, final_cmd);
-        pio_i2c_stop(mlx_pio, mlx_sm);
-        ok = dma_wait_with_timeout(dma_rx_chan, MLX_DMA_TIMEOUT_US);
+        ok = i2c_put_with_timeout(mlx_pio, mlx_sm, final_cmd, MLX_I2C_TIMEOUT_US) &&
+             i2c_stop_timeout(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US) &&
+             dma_wait_with_timeout(dma_rx_chan, MLX_DMA_TIMEOUT_US);
     }
 
     if (!ok) {
@@ -218,11 +326,11 @@ int MLX90640_I2CRead(uint8_t slaveAddr, uint16_t startAddress, uint16_t nMemAddr
         return -MLX90640_I2C_NACK_ERROR;
     }
 
-    i2c_wait_idle(mlx_pio, mlx_sm);
+    ok = i2c_wait_idle(mlx_pio, mlx_sm, MLX_I2C_TIMEOUT_US);
     i2c_rx_enable(mlx_pio, mlx_sm, false);
     i2c_set_push_thresh(mlx_pio, mlx_sm, 8u);
 
-    if (pio_i2c_check_error(mlx_pio, mlx_sm)) {
+    if (!ok) {
         i2c_recover_bus();
         return -MLX90640_I2C_NACK_ERROR;
     }

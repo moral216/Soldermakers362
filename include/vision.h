@@ -1,14 +1,20 @@
-#pragma once
+#ifndef VISION_H
+#define VISION_H
+
 #include <stdbool.h>
 #include <stdint.h>
 
 typedef struct {
-    float x;            // 0.0 to 31.0
-    float y;            // 0.0 to 23.0
-    float peak_temp;    // Hottest pixel in °C
-    uint32_t frame_id;  // Increments on every processed frame
+    float x;
+    float y;
+    float peak_temp;
+    uint32_t frame_id;
+    uint32_t timestamp_ms;
     bool iron_detected;
+    bool sensor_fault;
 } IronTarget;
 
 void vision_start(void);
 bool vision_get_target(IronTarget *out);
+
+#endif
