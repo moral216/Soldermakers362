@@ -1,43 +1,59 @@
-/**
- * main.c — RP2350 ADC self-test. NOTHING needs to be wired.
- *
- * Reads the RP2350's built-in temperature sensor, which is wired to the ADC
- * inside the chip. If you get sensible numbers, the ADC works.
- *
- * Serial monitor at 115200. Press a fingertip on the big chip in the middle
- * of the board and watch the temperature climb.
- */
+// Core 0: motor control and logging. Core 1: thermal vision.
 #include <stdio.h>
+#include <stdint.h>
 #include "pico/stdlib.h"
 #include "vision.h"
+#include "motor.h"
+
+#define MOTOR_TEST_MODE 0
+// 0 = log IK only (no PWM). 1 = detached-servo tracking test.
+#define TRACK_OUTPUT_ENABLE 1
+#define CAMERA_TIMEOUT_MS 1000u
+#define MOTOR_UPDATE_MS 20u
 
 int main(void) {
     stdio_init_all();
     sleep_ms(2000);
-
-    printf("Launching Core 1 vision...\n");
-    vision_start();
-
-    uint32_t last_frame_id = 0;
-
+#if MOTOR_TEST_MODE
+    motor_init();
+    uint32_t start = to_ms_since_boot(get_absolute_time());
     while (1) {
-        IronTarget target;
-        if (vision_get_target(&target)) {
-            if (target.frame_id != last_frame_id) {
-                last_frame_id = target.frame_id;
-                if (target.iron_detected) {
-                    printf("DETECTED | x=%5.2f, y=%5.2f | peak=%5.1f C\n",
-                           target.x, target.y, target.peak_temp);
-                } else {
-                    printf("IDLE     | peak=%5.1f C\n", target.peak_temp);
-                }
-            }
-        } else {
-            printf("WAITING  | initializing camera...\n");
-        }
-        sleep_ms(50);
+        uint32_t phase = ((to_ms_since_boot(get_absolute_time()) - start) / 3000u) % 3u;
+        motor_bench_update(phase == 0 ? 0.5f : phase == 1 ? 0.0f : 1.0f);
+        sleep_ms(MOTOR_UPDATE_MS);
     }
-
+#else
+    if (TRACK_OUTPUT_ENABLE) motor_init();
+    printf("Planar arm: camera + IK (%s)\n", TRACK_OUTPUT_ENABLE ? "PWM ON" : "log only");
+    vision_start();
+    uint32_t last_frame = 0;
+    bool last_valid = false;
+    bool first = true;
+    while (1) {
+        IronTarget t = {0};
+        bool available = vision_get_target(&t);
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        bool fresh = available && (uint32_t)(now - t.timestamp_ms) <= CAMERA_TIMEOUT_MS;
+        bool valid = fresh && t.iron_detected && !t.sensor_fault;
+        if (TRACK_OUTPUT_ENABLE) motor_update(t.x, t.y, valid, true);
+        if (first || valid != last_valid || (available && t.frame_id != last_frame)) {
+            if (valid) {
+                float x, y;
+                int b, e;
+                bool reachable = motor_solve(t.x, t.y, &x, &y, &b, &e);
+                printf("PIX %.2f %.2f | MM %.1f %.1f | ", t.x, t.y, x, y);
+                if (reachable) printf("TARGET %d %d us\n", b, e);
+                else printf("HOLD: outside joint/workspace limits\n");
+            } else {
+                printf("HOLD: %s\n", !available ? "waiting for camera" : t.sensor_fault ? "sensor fault" : !fresh ? "stale frame" : "target lost");
+            }
+            last_frame = t.frame_id;
+            last_valid = valid;
+            first = false;
+        }
+        sleep_ms(MOTOR_UPDATE_MS);
+    }
+#endif
     return 0;
 }
 
