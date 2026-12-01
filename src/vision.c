@@ -20,9 +20,7 @@
 #define IRON_DETECT_FLOOR_OFF_C 55.0f
 #define IRON_PIXEL_MIN_C 55.0f
 #define IRON_PEAK_WINDOW_C 15.0f
-
-// EMA smoothing factor (0.0 = frozen, 1.0 = raw/unfiltered)
-#define CENTROID_EMA_ALPHA         0.35f
+#define CENTROID_EMA_ALPHA 0.35f
 
 static uint32_t core1_stack[2048];
 
