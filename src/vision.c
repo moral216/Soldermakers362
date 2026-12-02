@@ -13,7 +13,7 @@
 #define MLX_TA_SHIFT_C 8.0f
 #define MLX_MAX_CONSECUTIVE_ERRORS 5
 
-// Relative-to-scene + absolute floor thresholds (handles low-emissivity tips while rejecting hands)
+// Hysterisis Detection 
 #define IRON_DETECT_DELTA_ON_C 35.0f
 #define IRON_DETECT_DELTA_OFF_C 25.0f
 #define IRON_DETECT_FLOOR_ON_C 65.0f
@@ -29,7 +29,7 @@ static uint16_t frame_data[834];
 static paramsMLX90640 mlx_params;
 static float temp_map[MLX90640_PIXEL_NUM];
 
-// Shared state between Core 1 (writer) and Core 0 (reader)
+// Shared state between Core 1 and Core 0
 static critical_section_t target_lock;
 static IronTarget latest_target = {0};
 static bool has_valid_frame = false;
